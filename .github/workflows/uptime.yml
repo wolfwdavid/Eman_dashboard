@@ -19,9 +19,9 @@ jobs:
             -H 'Origin: https://wolfwdavid.github.io' -H 'Access-Control-Request-Method: POST')
           echo "status=$code"
           test "$code" = "204"
-      - name: Chat job submission must be accepted
+      # /health starts no chat job, so the probe costs no model call and leaves nothing behind.
+      - name: Health route must answer
         run: |
-          body=$(curl -s --max-time 20 -X POST https://agent.diversityincludesdisability.org/chat \
-            -H 'Content-Type: application/json' -d '{"message":"ping","session_id":"uptime"}')
+          body=$(curl -s --max-time 20 https://agent.diversityincludesdisability.org/health)
           echo "$body"
-          echo "$body" | grep -q '"job_id"'
+          echo "$body" | grep -q '"status": *"ok"'

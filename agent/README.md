@@ -140,7 +140,8 @@ every refresh logs `PermissionError` and `GET /` returns 404. One-time fix, appl
 ssh -i <key> ubuntu@<vm-ip> "sudo chgrp -R 1000 /opt/did-agent/agent/dashboard && sudo chmod -R g+rwX /opt/did-agent/agent/dashboard"
 ```
 
-**Health checks.** `POST /chat` with a JSON `message` returns a `job_id`; poll `GET /chat/<job_id>`
+**Health checks.** `GET /health` returns `{"status": "ok"}` without starting a chat job; the uptime
+workflow uses it. `POST /chat` with a JSON `message` returns a `job_id`; poll `GET /chat/<job_id>`
 for the reply. The first reply after a restart can take up to a minute while Ollama loads the model
 and the facts; later ones take a few seconds. `GET /` returns 200 once the dashboard file exists.
 POST replies that refuse a request (404 unknown path, 401 missing token) read the request body first,
@@ -217,6 +218,33 @@ when the page loads and sends it with every question as `session_id`:
 
 Tests: `tests/test_chat_sessions.py`.
 
+### Who may call the chat API (`CHAT_API_TOKEN`)
+
+`CHAT_API_TOKEN` in `.env` is the only switch. Blank (the setting for the public website
+chat, whose widget sends no token): anyone may call `POST /chat`, `POST /chat/transcribe`
+and `GET /chat/<job_id>`, held back by the limits below. Set: all three need
+`Authorization: Bearer <token>`, however the request arrives. Requests through a
+`trycloudflare.com` quick tunnel used to skip the token; they no longer do, because the
+`Host` header that marked them is chosen by the caller. `GET /health` and the static
+dashboard files never need a token.
+
+### Limits on `POST /chat`
+
+| Status | Meaning |
+|---|---|
+| 400 | body is not a JSON object, or `message` is missing, empty or not a string |
+| 401 | `CHAT_API_TOKEN` is set and the request lacks the matching header |
+| 408 | the whole body did not arrive within 20 seconds |
+| 413 | body over 16,384 bytes; it is not read and the connection is closed |
+| 429 | more than 10 submissions per minute from one client, or more than 60 per minute from everyone together; `Retry-After` gives the seconds to wait. Refused requests count too |
+| 503 | 4 replies are already being generated; try again shortly |
+
+The client is identified as for `/chat/transcribe` (see "Client IP for the rate limit"
+below), with a separate budget. A job that is never polled is dropped 15 minutes after
+it was submitted. The numbers are constants in `did_agent/chat_api.py`.
+
+Tests: `tests/test_chat_limits.py`.
+
 ### Voice transcription endpoint (`POST /chat/transcribe`)
 
 Used by the dashboard mic on browsers without built-in speech recognition
@@ -236,7 +264,7 @@ Errors are `{"error": "..."}` with these statuses:
 |---|---|
 | 200 | transcript returned |
 | 400 | empty body or invalid `Content-Length` |
-| 401 | `CHAT_API_TOKEN` is set and the request lacks a matching `Authorization: Bearer` header (the same check `/chat` uses, so requests via the `trycloudflare.com` quick tunnel are exempt, as for `/chat`) |
+| 401 | `CHAT_API_TOKEN` is set and the request lacks a matching `Authorization: Bearer` header (the same check `/chat` uses; no address or header exempts a request) |
 | 408 | the whole body did not arrive within 20 seconds; the connection is closed |
 | 411 | no `Content-Length` header |
 | 413 | body over 1,048,576 bytes (1 MiB); the body is not read and the connection is closed |

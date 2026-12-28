@@ -148,7 +148,7 @@ Everything else stays exactly as transferred — especially:
 | `TELEGRAM_ALLOWED_CHAT_IDS` | `793244510` (David) + `6577520928` (Eman). |
 | `NOTION_TOKEN` / `NOTION_GRANTS_DATA_SOURCE_ID` | Points at the **existing** DB with 28 seeded grants. |
 | `TIMEZONE=America/New_York` | Drives the midnight scrape, 9AM reminders, Monday digest. |
-| `CHAT_API_TOKEN` / `CHAT_API_PORT` | The dashboard chat widget authenticates with these. |
+| `CHAT_API_TOKEN` / `CHAT_API_PORT` | Leave `CHAT_API_TOKEN` blank if the public dashboard widget should reach this bot: the widget sends no token, and a set token is required on every request, through a tunnel too. |
 
 **Do NOT run `python -m did_agent.bootstrap create`** — that makes a *second* empty Notion DB.
 
