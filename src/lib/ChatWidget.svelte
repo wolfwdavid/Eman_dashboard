@@ -60,10 +60,12 @@
 		return sessionId;
 	}
 
-	// Discover API: try localhost, fall back to tunnel URL from GitHub.
+	// Discover API: in dev try localhost first, otherwise the public URL from GitHub.
+	// A published page does not probe the visitor's own machine.
 	// Called from onMount only, so prerender makes no network request.
 	async function loadConfig() {
 		try {
+			if (!import.meta.env.DEV) throw new Error();
 			const r = await fetch(LOCAL + '/chat-config.json', { signal: AbortSignal.timeout(2000) });
 			if (!r.ok) throw new Error();
 		} catch {
