@@ -4,6 +4,7 @@ Exposes:
   POST /chat  — submit a message, get back a job_id immediately
   POST /chat/transcribe — upload a short audio clip, get back {"text": ...}
   GET  /chat/<job_id> — poll for the result (pending / done)
+  GET  /health — liveness probe, touches nothing
   GET  /*     — serve dashboard static files
 
 Async design: Cloudflare quick tunnels have a 100s timeout, but Ollama
@@ -16,6 +17,7 @@ Only binds to 127.0.0.1 (public access via Cloudflare tunnel).
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import logging
@@ -101,8 +103,38 @@ class SessionStore:
 _SESSIONS = SessionStore()
 _DASHBOARD_DIR = Path(__file__).resolve().parent.parent / "dashboard"
 
-# Job store: job_id -> {"status": "pending"|"done"|"error", "reply": str}
-_JOBS: dict[str, dict] = {}
+# Job store: job_id -> (created, {"status": "pending"|"done"|"error", "reply": str}).
+# Insertion order is creation order, so the oldest job is always first.
+_JOBS: dict[str, tuple[float, dict]] = {}
+_JOBS_LOCK = threading.Lock()
+# A job nobody polls is dropped this long after it was submitted. The widget gives up
+# polling after 6 minutes.
+JOB_TTL_SECONDS = 15 * 60
+
+# --- /chat limits -------------------------------------------------------------
+MAX_CHAT_BYTES = 16_384
+# Submissions per minute from all clients together, on top of the per-client limit.
+_CHAT_GLOBAL_LIMIT = 60
+# Replies being generated at once; each one is a thread and an LLM call.
+_CHAT_SLOTS = 4
+
+
+def _expire_jobs(now: float | None = None) -> None:
+    now = time.monotonic() if now is None else now
+    with _JOBS_LOCK:
+        while _JOBS:
+            job_id, (created, _) = next(iter(_JOBS.items()))
+            if now - created <= JOB_TTL_SECONDS:
+                break
+            del _JOBS[job_id]
+
+
+def _finish_job(job_id: str, result: dict) -> None:
+    with _JOBS_LOCK:
+        # A job that expired while it ran stays gone.
+        if job_id in _JOBS:
+            _JOBS[job_id] = (_JOBS[job_id][0], result)
+
 
 # --- /chat/transcribe limits (D-15) -----------------------------------------
 MAX_AUDIO_BYTES = 1_048_576
@@ -281,12 +313,18 @@ def _make_handler(
     whisper_slots=None,
     body_deadline: float = _BODY_DEADLINE,
     transcribe_deadline: float = _TRANSCRIBE_DEADLINE,
+    chat_limiter=None,
+    chat_global_limiter=None,
+    chat_slots=None,
 ):
     """Create a request handler class closed over the agent and settings."""
     token = settings.chat_api_token
     trust_cf = settings.chat_trust_cf_connecting_ip
     limiter = limiter or _RateLimiter()
     whisper_slots = whisper_slots or threading.BoundedSemaphore(_WHISPER_SLOTS)
+    chat_limiter = chat_limiter or _RateLimiter()
+    chat_global_limiter = chat_global_limiter or _RateLimiter(limit=_CHAT_GLOBAL_LIMIT)
+    chat_slots = chat_slots or threading.BoundedSemaphore(_CHAT_SLOTS)
 
     class Handler(BaseHTTPRequestHandler):
         # Per-read socket timeout (T-08-08). Upload bodies are additionally held to a
@@ -301,13 +339,22 @@ def _make_handler(
         def do_GET(self):
             path = self.path.split("?")[0].lstrip("/")
 
+            if path == "health":
+                self._json_response(200, {"status": "ok"})
+                return
+
             # Poll for job result: GET /chat/<job_id>
             if path.startswith("chat/"):
+                if not self._token_ok():
+                    self._json_response(401, {"error": "Unauthorized"})
+                    return
                 job_id = path[5:]
-                job = _JOBS.get(job_id)
-                if not job:
+                _expire_jobs()
+                entry = _JOBS.get(job_id)
+                if not entry:
                     self._json_response(404, {"error": "Unknown job"})
                     return
+                job = entry[1]
                 self._json_response(200, job)
                 # Clean up completed jobs after retrieval
                 if job["status"] in ("done", "error"):
@@ -334,9 +381,12 @@ def _make_handler(
             self.wfile.write(data)
 
         def _token_ok(self) -> bool:
-            # Token auth — skip for Cloudflare tunnel requests.
-            if token and "trycloudflare.com" not in (self.headers.get("Host") or ""):
-                return self.headers.get("Authorization", "") == f"Bearer {token}"
+            # CHAT_API_TOKEN is the one switch: blank means the chat is public, set means
+            # every request needs it. Nothing the client sends can waive it.
+            if token:
+                return hmac.compare_digest(
+                    self.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()
+                )
             return True
 
         def _authorized(self) -> bool:
@@ -452,23 +502,62 @@ def _make_handler(
             if route != "/chat":
                 self._reject_upload(404, {"error": "Not found"}, drain_limit=_OVER_LIMIT_DRAIN_BYTES)
                 return
+            # Same order as /chat/transcribe: the limiter first, so refused requests count.
+            key = client_ip(self.client_address[0], self.headers, trust_cf)
+            for lim, lim_key in ((chat_limiter, key), (chat_global_limiter, "all")):
+                if not lim.allow(lim_key):
+                    self._reject_upload(
+                        429,
+                        {"error": "Too many requests"},
+                        {"Retry-After": str(lim.retry_after(lim_key))},
+                        drain_limit=MAX_CHAT_BYTES,
+                    )
+                    return
             if not self._authorized():
                 return
             try:
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length)) if length else {}
-            except (json.JSONDecodeError, ValueError):
-                self.send_error(400, "Invalid JSON")
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._json_response(400, {"error": "Invalid Content-Length"})
+                return
+            if length > MAX_CHAT_BYTES:
+                # Answered without reading the body, as for an oversize audio upload.
+                self.close_connection = True
+                self._json_response(413, {"error": "Message too large"}, {"Connection": "close"})
+                self._linger()
+                return
+            status, raw = self._read_body(length) if length > 0 else ("ok", b"{}")
+            if status != "ok":
+                code, data = (
+                    (408, {"error": "Upload too slow"}) if status == "timeout" else (400, {"error": "Incomplete body"})
+                )
+                try:
+                    self._json_response(code, data, {"Connection": "close"})
+                except OSError:
+                    return  # the client has already gone
+                if status == "timeout":
+                    self._linger()
+                return
+            try:
+                body = json.loads(raw)
+            except (ValueError, RecursionError):
+                self._json_response(400, {"error": "Invalid JSON"})
                 return
 
-            message = (body.get("message") or "").strip()
+            message = body.get("message") if isinstance(body, dict) else None
+            message = message.strip() if isinstance(message, str) else ""
             if not message:
                 self._json_response(400, {"error": "message is required"})
                 return
 
+            if not chat_slots.acquire(blocking=False):
+                self._json_response(503, {"error": "Server busy, try again"})
+                return
             session = valid_session(body.get("session_id"))
             job_id = uuid.uuid4().hex[:12]
-            _JOBS[job_id] = {"status": "pending"}
+            _expire_jobs()
+            with _JOBS_LOCK:
+                _JOBS[job_id] = (time.monotonic(), {"status": "pending"})
 
             # Run inference in a background thread so we respond within seconds.
             def _run():
@@ -479,10 +568,12 @@ def _make_handler(
                         session,
                         history + [{"role": "user", "content": message}, {"role": "assistant", "content": reply}],
                     )
-                    _JOBS[job_id] = {"status": "done", "reply": reply or "(no reply)"}
+                    _finish_job(job_id, {"status": "done", "reply": reply or "(no reply)"})
                 except Exception:
                     log.exception("agent.respond failed in chat API")
-                    _JOBS[job_id] = {"status": "error", "reply": "Agent error — try again."}
+                    _finish_job(job_id, {"status": "error", "reply": "Agent error — try again."})
+                finally:
+                    chat_slots.release()
 
             threading.Thread(target=_run, daemon=True).start()
             self._json_response(202, {"job_id": job_id})
